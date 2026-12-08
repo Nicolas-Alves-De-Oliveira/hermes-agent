@@ -76,6 +76,16 @@ async def main():
     await web.TCPSite(runner, "0.0.0.0", port).start()
 
     async def configure():
+        # Keep the free Render gateway small: load only the Telegram transport by default.
+        # Additional plugins can be explicitly enabled through a comma-separated env var.
+        plugin_names = [
+            name.strip() for name in os.environ.get(
+                "HERMES_RENDER_ENABLED_PLUGINS", "telegram-platform"
+            ).split(",") if name.strip()
+        ]
+        await _config_command(
+            "plugins.enabled", __import__("json").dumps(plugin_names), env
+        )
         for key, value in (
             ("model.provider", "custom"), ("model.default", model),
             ("model.base_url", base_url), ("model.api_key", provider_key),
