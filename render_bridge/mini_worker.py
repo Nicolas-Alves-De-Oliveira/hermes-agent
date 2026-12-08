@@ -65,7 +65,7 @@ class HermesMini:
         self.profile_api = None
         self.coordinator = None
         self.session = ClientSession(
-            timeout=ClientTimeout(total=None, sock_connect=10, sock_read=None),
+            timeout=ClientTimeout(total=None, sock_connect=15, sock_read=None),
             auto_decompress=False,
             trust_env=False,
         )
@@ -84,7 +84,6 @@ class HermesMini:
                     headers={"Authorization": "Bearer " + token},
                     heartbeat=20,
                     max_msg_size=2 * _MAX_BODY,
-                    timeout=ClientTimeout(total=None, sock_connect=15),
                 ) as ws:
                     print("Conexão com Hermes Cloud aberta; aguardando sincronização.", flush=True)
                     delay = 3
