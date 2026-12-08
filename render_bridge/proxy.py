@@ -139,7 +139,7 @@ async def _handle_local_profiles(request, path, profile_api, coordinator):
                     "error": "Profile backup is unavailable; no changes were made"
                 }, status=503)
             response = await _call_profile_api(request, path, profile_api)
-            data, status = response
+            status, data = response
             if 200 <= status < 300:
                 try:
                     await coordinator.save()
@@ -148,7 +148,7 @@ async def _handle_local_profiles(request, path, profile_api, coordinator):
                         "error": "Profile may have changed, but backup failed; check before retrying"
                     }, status=503)
             return web.json_response(data, status=status)
-    data, status = await _call_profile_api(request, path, profile_api)
+    status, data = await _call_profile_api(request, path, profile_api)
     return web.json_response(data, status=status)
 
 
@@ -158,6 +158,6 @@ async def _call_profile_api(request, path, profile_api):
         try:
             body = await request.json()
         except (ValueError, web.HTTPException):
-            return {"error": "Invalid JSON body"}, 400
+            return 400, {"error": "Invalid JSON body"}
     return await profile_api.handle_request(request.method, path, body)
 
