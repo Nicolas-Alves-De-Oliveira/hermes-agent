@@ -1,7 +1,6 @@
 """Render entrypoint for a single gateway and a private profile backup bridge."""
 import asyncio
 import os
-import secrets
 import signal
 import sys
 from pathlib import Path
@@ -11,8 +10,8 @@ from aiohttp import web
 from bootstrap import initialize
 from coordinator import Coordinator
 from credentials import ensure_profile_key
-from dashboard import DashboardClient, DashboardError
 from github_store import GitHubStore
+from profile_api import LocalProfileAPI
 from proxy import build_app
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -45,14 +44,11 @@ async def main():
     token = _required("HERMES_DATA_GITHUB_TOKEN")
     port = int(os.environ.get("PORT", "10000"))
     home = Path(os.environ.get("HERMES_HOME", "/opt/data"))
-    dash_token = secrets.token_urlsafe(48)
+    os.environ.update({"HOME": str(home), "HERMES_HOME": str(home)})
     env = dict(os.environ)
     # The GitHub write credential belongs to this supervisor, not to agents/tools.
     env.pop("HERMES_DATA_GITHUB_TOKEN", None)
     env.update({
-        "HOME": str(home),
-        "HERMES_HOME": str(home),
-        "HERMES_DASHBOARD_SESSION_TOKEN": dash_token,
         "API_SERVER_ENABLED": "true",
         "API_SERVER_HOST": "127.0.0.1",
         "API_SERVER_PORT": "8642",
@@ -61,19 +57,18 @@ async def main():
     # Use Hermes's own redactor, rejecting (not silently altering) potential secrets.
     from agent.redact import redact_sensitive_text
     redact = lambda text: redact_sensitive_text(text, force=True)
-    dashboard = DashboardClient("http://127.0.0.1:9119", dash_token)
     store = GitHubStore(repository=repo, branch=branch, token=token, redact=redact)
-    await dashboard.start()
     await store.start()
+    profiles = LocalProfileAPI(home, redact)
     coordinator = Coordinator(
-        dashboard, store, redact,
+        profiles, store, redact,
         ensure_key=lambda name: ensure_profile_key(home, name, api_key),
     )
     ready = False
     children = []
     app = build_app(
-        gateway_url="http://127.0.0.1:8642", dashboard_url="http://127.0.0.1:9119",
-        api_key=api_key, dashboard_token=dash_token, coordinator=coordinator,
+        gateway_url="http://127.0.0.1:8642", api_key=api_key,
+        profile_api=profiles, coordinator=coordinator,
         ready=lambda: ready,
     )
     runner = web.AppRunner(app, access_log=None)
@@ -88,30 +83,11 @@ async def main():
         ):
             await _config_command(key, value, env)
 
-    async def start_dashboard():
-        child = await asyncio.create_subprocess_exec(
-            "hermes", "dashboard", "--host", "127.0.0.1", "--port", "9119", "--no-open",
-            env=env,
-        )
-        children.append(child)
-
-    async def wait_dashboard():
-        deadline = asyncio.get_running_loop().time() + 600
-        while asyncio.get_running_loop().time() < deadline:
-            if children and children[0].returncode is not None:
-                raise RuntimeError("Dashboard stopped during startup")
-            try:
-                await dashboard.list_profiles()
-                return
-            except DashboardError:
-                await asyncio.sleep(3)
-        raise RuntimeError("Dashboard startup timed out")
-
     async def start_gateway():
         children.append(await asyncio.create_subprocess_exec("hermes", "gateway", "run", env=env))
 
     try:
-        await initialize(configure, start_dashboard, wait_dashboard, coordinator, start_gateway)
+        await initialize(configure, coordinator, start_gateway)
         ready = True
         print("[render-bridge] Profile restoration complete; gateway starting", flush=True)
         stop = asyncio.Event()
@@ -134,7 +110,6 @@ async def main():
             if child.returncode is None:
                 child.terminate()
         await asyncio.gather(*(child.wait() for child in children), return_exceptions=True)
-        await dashboard.close()
         await store.close()
         await runner.cleanup()
 

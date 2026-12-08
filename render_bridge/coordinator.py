@@ -9,20 +9,20 @@ class CoordinatorError(RuntimeError):
 
 
 class Coordinator:
-    def __init__(self, dashboard, store, redact, ensure_key=lambda name: None):
-        self.dashboard = dashboard
+    def __init__(self, profiles, store, redact, ensure_key=lambda name: None):
+        self.profiles = profiles
         self.store = store
         self.redact = redact
         self.ensure_key = ensure_key
         self.lock = asyncio.Lock()
 
     async def current(self):
-        profiles = await self.dashboard.list_profiles()
+        profiles = await self.profiles.list_profiles()
         # Validate names before using them to build URL paths.
         preliminary = build_snapshot(profiles, {}, self.redact)
         souls = {}
         for record in preliminary["profiles"]:
-            souls[record["name"]] = await self.dashboard.get_soul(record["name"])
+            souls[record["name"]] = await self.profiles.get_soul(record["name"])
         return build_snapshot(profiles, souls, self.redact)
 
     async def save(self):
@@ -40,7 +40,8 @@ class Coordinator:
             await self.store.write(current)
             return
         saved = parse_snapshot(saved, self.redact)
-        default = next((p for p in await self.dashboard.list_profiles() if p.get("is_default")), {})
+        listed = await self.profiles.list_profiles()
+        default = next((p for p in listed if p.get("is_default")), {})
         existing = {item["name"]: item for item in (await self.current())["profiles"]}
         for record in saved["profiles"]:
             if record["name"] in existing:
@@ -51,7 +52,7 @@ class Coordinator:
                 (default.get("model") or "") == record["model"]
                 and (default.get("provider") or "") == record["provider"]
             )
-            await self.dashboard.create(record, inherit_model=inherit_model)
+            await self.profiles.create(record, inherit_model=inherit_model)
         current = {item["name"]: item for item in (await self.current())["profiles"]}
         for record in saved["profiles"]:
             if current.get(record["name"]) != record:

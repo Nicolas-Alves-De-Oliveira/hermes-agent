@@ -30,9 +30,10 @@ def _external_auth(request, expected):
     return hmac.compare_digest(supplied.encode(), ("Bearer " + expected).encode())
 
 
-def build_app(*, gateway_url, dashboard_url, api_key, dashboard_token, coordinator=None, ready=lambda: True):
-    if not api_key or not dashboard_token:
-        raise ValueError("Both bridge credentials must be set")
+def build_app(*, gateway_url, api_key, coordinator=None, profile_api=None,
+              dashboard_url=None, dashboard_token=None, ready=lambda: True):
+    if not api_key or (profile_api is None and (not dashboard_url or not dashboard_token)):
+        raise ValueError("Bridge credentials and a profile API must be set")
     app = web.Application(client_max_size=20 * 1024 * 1024)
 
     async def create_session(app):
@@ -56,6 +57,8 @@ def build_app(*, gateway_url, dashboard_url, api_key, dashboard_token, coordinat
             target_path = request.path[len("/_profiles"):]
             if not _allowed(request.method, target_path):
                 return web.json_response({"error": "Not found"}, status=404)
+            if profile_api is not None:
+                return await _handle_local_profiles(request, target_path, profile_api, coordinator)
             base = dashboard_url
         else:
             target_path = request.path
@@ -121,4 +124,40 @@ def build_app(*, gateway_url, dashboard_url, api_key, dashboard_token, coordinat
 
     app.router.add_route("*", "/{tail:.*}", forward)
     return app
+
+
+async def _handle_local_profiles(request, path, profile_api, coordinator):
+    writes = request.method in {"POST", "PUT", "DELETE"}
+    if writes:
+        if coordinator is None:
+            return web.json_response({"error": "Profile backup is unavailable"}, status=503)
+        async with coordinator.lock:
+            try:
+                await coordinator.store.read()
+            except Exception:
+                return web.json_response({
+                    "error": "Profile backup is unavailable; no changes were made"
+                }, status=503)
+            response = await _call_profile_api(request, path, profile_api)
+            data, status = response
+            if 200 <= status < 300:
+                try:
+                    await coordinator.save()
+                except Exception:
+                    return web.json_response({
+                        "error": "Profile may have changed, but backup failed; check before retrying"
+                    }, status=503)
+            return web.json_response(data, status=status)
+    data, status = await _call_profile_api(request, path, profile_api)
+    return web.json_response(data, status=status)
+
+
+async def _call_profile_api(request, path, profile_api):
+    body = None
+    if request.method in {"POST", "PUT", "PATCH"}:
+        try:
+            body = await request.json()
+        except (ValueError, web.HTTPException):
+            return {"error": "Invalid JSON body"}, 400
+    return await profile_api.handle_request(request.method, path, body)
 
