@@ -76,16 +76,6 @@ async def main():
     await web.TCPSite(runner, "0.0.0.0", port).start()
 
     async def configure():
-        # Keep the free Render gateway small: load only the Telegram transport by default.
-        # Additional plugins can be explicitly enabled through a comma-separated env var.
-        plugin_names = [
-            name.strip() for name in os.environ.get(
-                "HERMES_RENDER_ENABLED_PLUGINS", "telegram-platform"
-            ).split(",") if name.strip()
-        ]
-        await _config_command(
-            "plugins.enabled", __import__("json").dumps(plugin_names), env
-        )
         for key, value in (
             ("model.provider", "custom"), ("model.default", model),
             ("model.base_url", base_url), ("model.api_key", provider_key),
@@ -126,7 +116,11 @@ async def main():
 
 if __name__ == "__main__":
     try:
-        asyncio.run(main())
+        if os.environ.get("HERMES_MINI_MODE", "").strip().lower() in {"1", "true", "yes"}:
+            from relay import main as run_relay
+            run_relay()
+        else:
+            asyncio.run(main())
     except Exception as exc:
         # Never print env values, API responses, paths with credentials or exception messages.
         print("[render-bridge] Startup failed: " + type(exc).__name__, file=sys.stderr, flush=True)
