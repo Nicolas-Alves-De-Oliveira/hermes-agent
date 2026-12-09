@@ -1,6 +1,7 @@
 """Hermes Mini: runs Hermes locally and maintains an authenticated Render tunnel."""
 import asyncio
 import base64
+import hmac
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ if str(ROOT) not in sys.path:
 from coordinator import Coordinator
 from profile_api import LocalProfileAPI
 from snapshot import parse_snapshot
+from resource_limits import JOB_OBJECT_LIMIT_JOB_MEMORY, MAX_MEMORY_LIMIT_MB, build_job_limit_info, enable_process_tree_memory_limit
 
 _HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -64,6 +66,13 @@ class HermesMini:
         self.gateway_log = None
         self.profile_api = None
         self.coordinator = None
+        self.usage_auth = None
+        self.usage_key = None
+        self.usage_url = None
+        self.models_url = None
+        self.usage_model = None
+        self.skills_api = None
+        self.skills_lock = asyncio.Lock()
         self.session = ClientSession(
             timeout=ClientTimeout(total=None, sock_connect=15, sock_read=None),
             auto_decompress=False,
@@ -91,7 +100,14 @@ class HermesMini:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                print("Hermes Cloud indisponível; nova tentativa em %s s (%s)." % (delay, type(exc).__name__), flush=True)
+                detail = ""
+                if isinstance(exc, ModuleNotFoundError):
+                    detail = " (módulo ausente: " + str(exc.name) + ")"
+                elif isinstance(exc, RuntimeError):
+                    detail = " (" + str(exc) + ")"
+                elif hasattr(exc, "status") and isinstance(getattr(exc, "status"), int):
+                    detail = " (HTTP " + str(exc.status) + ")"
+                print("Hermes Cloud indisponível; nova tentativa em %s s (%s%s)." % (delay, type(exc).__name__, detail), flush=True)
             await asyncio.sleep(delay)
             delay = min(delay * 2, 60)
 
@@ -119,6 +135,11 @@ class HermesMini:
         required = ("api_server_key", "freeapi_api_key", "freeapi_base_url", "freeapi_model")
         if any(not isinstance(config.get(key), str) or not config[key] for key in required):
             raise RuntimeError("Cloud configuration is incomplete")
+        self.usage_auth = config["api_server_key"]
+        self.usage_key = config["freeapi_api_key"]
+        self.usage_url = config["freeapi_base_url"].rstrip("/") + "/usage"
+        self.models_url = config["freeapi_base_url"].rstrip("/") + "/models?available=true"
+        self.usage_model = config["freeapi_model"]
         if self.gateway is not None:
             await self._stop_gateway()
 
@@ -156,11 +177,13 @@ class HermesMini:
             await self._config(key, value, env)
 
         self.profile_api = LocalProfileAPI(self.home, redact)
+        from local_skills import LocalSkills
+        self.skills_api = LocalSkills(self.home, ROOT / "skills")
         initial = hello.get("snapshot") if hello.get("backup_read_ok") else None
         self.memory_store = MemoryStore(initial, redact)
         self.coordinator = Coordinator(
             self.profile_api, self.memory_store, redact,
-            ensure_key=lambda name: self._ensure_profile_key(name, config["api_server_key"]),
+            ensure_key=lambda name: self._ensure_profile_key(name, config["api_server_key"], config["freeapi_api_key"]),
         )
         await self.coordinator.restore()
         self._start_gateway(env)
@@ -238,9 +261,9 @@ class HermesMini:
             self.gateway_log.close()
             self.gateway_log = None
 
-    def _ensure_profile_key(self, name, api_key):
+    def _ensure_profile_key(self, name, api_key, model_key):
         from credentials import ensure_profile_key
-        ensure_profile_key(self.home, name, api_key)
+        ensure_profile_key(self.home, name, api_key, model_key)
 
     async def _handle_request(self, ws, message):
         request_id = message.get("id")
@@ -295,6 +318,12 @@ class HermesMini:
         path = message.get("path", "")
         if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
             raise ValueError("Invalid gateway path")
+        if path == "/_montana/usage":
+            await self._handle_usage(ws, message)
+            return
+        if path in {"/_montana/skills", "/_montana/skills/import", "/_montana/skills/assign"}:
+            await self._handle_skills(ws, message)
+            return
         body = self._decode_body(message.get("body", ""))
         headers = _header_list(message.get("headers", []))
         async with self.session.request(
@@ -315,6 +344,94 @@ class HermesMini:
                     "data": base64.b64encode(chunk).decode("ascii"),
                 })
         await self._send(ws, {"type": "end", "id": message.get("id")})
+
+    def _authorized(self, message):
+        auth = next((v for k, v in _header_list(message.get("headers", [])) if k.lower() == "authorization"), "")
+        return bool(self.usage_auth and hmac.compare_digest(auth, "Bearer " + self.usage_auth))
+
+    async def _json_response(self, ws, message, status, result):
+        body = json.dumps(result, ensure_ascii=False).encode("utf-8")
+        await self._send(ws, {"type": "response", "id": message.get("id"), "status": status, "headers": [["Content-Type", "application/json; charset=utf-8"]]})
+        await self._send(ws, {"type": "chunk", "id": message.get("id"), "data": base64.b64encode(body).decode("ascii")})
+        await self._send(ws, {"type": "end", "id": message.get("id")})
+
+    async def _handle_skills(self, ws, message):
+        from local_skills import SkillsError
+        if not self._authorized(message):
+            await self._json_response(ws, message, 401, {"error": "Não autorizado"})
+            return
+        path, method = message.get("path"), message.get("method")
+        try:
+            async with self.skills_lock:
+                if path == "/_montana/skills" and method == "GET":
+                    result = await asyncio.to_thread(self.skills_api.catalog)
+                elif method == "POST" and path in {"/_montana/skills/import", "/_montana/skills/assign"}:
+                    body = json.loads(self._decode_body(message.get("body", "")))
+                    if not isinstance(body, dict):
+                        raise SkillsError("Solicitação inválida")
+                    if path.endswith("/import"):
+                        result = await asyncio.to_thread(self.skills_api.import_file, body.get("filename"), body.get("content"))
+                    else:
+                        result = await asyncio.to_thread(self.skills_api.assign, body.get("agent"), body.get("skillId"))
+                else:
+                    await self._json_response(ws, message, 405, {"error": "Operação não disponível"})
+                    return
+            await self._json_response(ws, message, 200, result)
+        except SkillsError as exc:
+            await self._json_response(ws, message, 400, {"error": str(exc)})
+        except ValueError:
+            await self._json_response(ws, message, 400, {"error": "Não foi possível processar a Skill; confira o nome e o arquivo."})
+        except Exception:
+            await self._json_response(ws, message, 500, {"error": "Falha ao acessar as Skills no Mini."})
+
+    async def _handle_usage(self, ws, message):
+        authorized = self._authorized(message)
+        status = 401
+        result = {"error": "Não autorizado"}
+        if authorized and message.get("method") == "GET":
+            try:
+                async with self.session.get(
+                    self.usage_url,
+                    headers={"Authorization": "Bearer " + self.usage_key, "Accept-Encoding": "identity"},
+                    timeout=ClientTimeout(total=25), allow_redirects=False,
+                ) as response:
+                    status = response.status
+                    data = await response.content.read(1024 * 1024 + 1)
+                    if status == 200 and len(data) <= 1024 * 1024:
+                        parsed = json.loads(data)
+                        result = {key: parsed.get(key) for key in ("month", "resetsAt", "requests", "tokens")}
+                        result["routingMode"] = self.usage_model
+                        result["byPlatform"] = [
+                            {key: row.get(key) for key in ("platform", "requests", "tokens")}
+                            for row in parsed.get("byPlatform", []) if isinstance(row, dict)
+                        ]
+                        result["byKey"] = [
+                            {key: row.get(key) for key in ("platform", "label", "enabled", "requests", "tokens", "requestCap", "tokenCap")}
+                            for row in parsed.get("byKey", []) if isinstance(row, dict)
+                        ]
+                        result["availableModels"] = None
+                        try:
+                            async with self.session.get(
+                                self.models_url,
+                                headers={"Authorization": "Bearer " + self.usage_key, "Accept-Encoding": "identity"},
+                                timeout=ClientTimeout(total=15), allow_redirects=False,
+                            ) as models_response:
+                                models_data = await models_response.content.read(2 * 1024 * 1024 + 1)
+                                if models_response.status == 200 and len(models_data) <= 2 * 1024 * 1024:
+                                    models = json.loads(models_data).get("data", [])
+                                    result["availableModels"] = [
+                                        {key: row.get(key) for key in ("id", "name", "owned_by")}
+                                        for row in models if isinstance(row, dict) and row.get("available") is True
+                                    ]
+                        except Exception:
+                            pass
+                    else:
+                        status = 502
+                        result = {"error": "Não foi possível consultar o uso do FreeLLMAPI"}
+            except Exception:
+                status = 502
+                result = {"error": "Não foi possível consultar o uso do FreeLLMAPI"}
+        await self._json_response(ws, message, status, result)
 
     @staticmethod
     def _decode_body(value):
@@ -348,10 +465,12 @@ async def main():
 
 if __name__ == "__main__":
     try:
+        if os.name == "nt":
+            enable_process_tree_memory_limit()
+            print("Hermes Mini memory cap: 3072 MiB for the process tree.", flush=True)
         asyncio.run(main())
     except KeyboardInterrupt:
         pass
     except Exception as exc:
         print("Hermes Mini parou: " + type(exc).__name__, file=sys.stderr, flush=True)
         raise SystemExit(1)
-
